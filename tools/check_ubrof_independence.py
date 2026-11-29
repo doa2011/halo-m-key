@@ -11,26 +11,29 @@ def audit(samples):
     for name, data, start, stop in samples:
         if not 0 <= start < stop < len(data):
             raise ValueError("invalid prefix bounds")
-        aligned.append(data[stop:stop+4096])
+        aligned.append((name, memoryview(data)[stop:], hashlib.sha256(data[start:stop]).hexdigest()))
         digest = hashlib.sha256(data[start:stop]).hexdigest()
         suffix = hashlib.sha256(data[stop:stop+4096]).hexdigest()
         groups.setdefault(digest, []).append({
             "sample_index": len(aligned)-1, "name": name, "prefix_length": stop-start,
             "following_4k_sha256": suffix, "next_tag": hex(data[stop]),
             "slice_length": len(data)})
-    # 对齐解析终点，比较其后有限字节；重复前缀并不等于独立模块。
+    # 全部样本两两比较；不把候选切片末尾当成真实对象边界。
     comparisons = []
-    for members in groups.values():
-        for i, left in enumerate(members):
-            for right in members[i+1:]:
-                a, b = aligned[left["sample_index"]], aligned[right["sample_index"]]
-                limit = min(len(a), len(b))
-                common = next((j for j in range(limit) if a[j] != b[j]), limit)
-                comparisons.append({"left": left["name"], "right": right["name"],
-                                    "compared_bytes": limit, "common_following_bytes": common,
-                                    "comparison_limit": 4096,
-                                    "fully_compared": len(a) == len(b) and len(a) < 4096,
-                                    "first_difference_verified": common < limit})
+    for i, (left, a, left_hash) in enumerate(aligned):
+        for right, b, right_hash in aligned[i+1:]:
+            limit = min(len(a), len(b))
+            common = next((j for j in range(limit) if a[j] != b[j]), limit)
+            different = common < limit
+            comparisons.append({"left": left, "right": right,
+                                "same_prefix": left_hash == right_hash,
+                                "compared_bytes": limit,
+                                "common_following_bytes": common,
+                                "comparison_limit": None,
+                                "fully_compared": len(a) == len(b),
+                                "first_difference_verified": different,
+                                "termination": "byte_difference" if different else
+                                    ("both_slice_ends" if len(a) == len(b) else "shorter_slice_end")})
     return {"aligned_following_comparisons": comparisons,
             "sample_count":sum(map(len,groups.values())),
             "unique_prefix_count":len(groups),"groups":groups,
@@ -66,6 +69,22 @@ class TestAudit(unittest.TestCase):
         self.assertFalse(c["first_difference_verified"])
     def test_distinct(self):
         self.assertEqual(audit([("a",b"ABCz",0,3),("b",b"ABDz",0,3)])["unique_prefix_count"],2)
+    def test_all_pairs_and_long_common_region(self):
+        shared = b"x" * 15036
+        r = audit([("a", b"ABC"+shared+b"1", 0, 3),
+                   ("b", b"ABC"+shared+b"2", 0, 3),
+                   ("c", b"ABD"+shared+b"3", 0, 3)])
+        pairs = r["aligned_following_comparisons"]
+        self.assertEqual(len(pairs), 3)
+        self.assertEqual(sum(c["same_prefix"] for c in pairs), 1)
+        self.assertTrue(all(c["common_following_bytes"] == 15036 for c in pairs))
+        self.assertTrue(all(c["termination"] == "byte_difference" for c in pairs))
+        self.assertFalse(r["module_boundaries_verified"])
+    def test_slice_end_distinction(self):
+        r = audit([("a", b"ABCx", 0, 3), ("b", b"ABCx", 0, 3),
+                   ("c", b"ABCxy", 0, 3)])
+        self.assertEqual([c["termination"] for c in r["aligned_following_comparisons"]],
+                         ["both_slice_ends", "shorter_slice_end", "shorter_slice_end"])
     def test_bounds(self):
         with self.assertRaises(ValueError):
             audit([("a",b"ABC",0,3)])
