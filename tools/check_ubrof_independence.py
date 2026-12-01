@@ -19,6 +19,9 @@ def audit(samples):
             "following_4k_sha256": suffix, "next_tag": hex(data[stop]),
             "slice_length": len(data)})
     # 全部样本两两比较；不把候选切片末尾当成真实对象边界。
+    # 2026-12-01: 基线快速 CI 46317878782 已通过，8 切片仅 2 前缀。
+    # 实际检查数包含首个差异字节；末字节差异仍属于完整检查。
+    # 本轮仅修正统计，真实模块边界、0xC1 语义及 REL 仍待验证。
     comparisons = []
     for i, (left, a, left_hash) in enumerate(aligned):
         for right, b, right_hash in aligned[i+1:]:
@@ -27,10 +30,10 @@ def audit(samples):
             different = common < limit
             comparisons.append({"left": left, "right": right,
                                 "same_prefix": left_hash == right_hash,
-                                "compared_bytes": limit,
+                                "compared_bytes": common + int(different),
                                 "common_following_bytes": common,
                                 "comparison_limit": None,
-                                "fully_compared": len(a) == len(b),
+                                "fully_compared": common + int(different) == len(a) == len(b),
                                 "first_difference_verified": different,
                                 "termination": "byte_difference" if different else
                                     ("both_slice_ends" if len(a) == len(b) else "shorter_slice_end")})
@@ -85,6 +88,22 @@ class TestAudit(unittest.TestCase):
                    ("c", b"ABCxy", 0, 3)])
         self.assertEqual([c["termination"] for c in r["aligned_following_comparisons"]],
                          ["both_slice_ends", "shorter_slice_end", "shorter_slice_end"])
+    def test_actual_comparison_count(self):
+        # 提前差异、末字节差异、完全相同及不等长样本。
+        for a, b, count, full in [
+            (b"xyz", b"ayz", 1, False),
+            (b"xyz", b"xya", 3, True),
+            (b"xyz", b"xyz", 3, True),
+            (b"x", b"xyz", 1, False),
+            (b"xyz", b"a", 1, False),
+        ]:
+            with self.subTest(a=a, b=b):
+                c = audit([("a", b"ABC"+a, 0, 3),
+                           ("b", b"ABC"+b, 0, 3)])["aligned_following_comparisons"][0]
+                self.assertEqual(c["compared_bytes"], count)
+                self.assertEqual(c["fully_compared"], full)
+                self.assertEqual(c["first_difference_verified"],
+                                 any(x != y for x, y in zip(a, b)))
     def test_bounds(self):
         with self.assertRaises(ValueError):
             audit([("a",b"ABC",0,3)])
