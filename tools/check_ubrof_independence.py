@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import unittest
 
-def shifted_overlap(a, b, max_shift=128, min_length=64):
+def shifted_overlap_reference(a, b, max_shift=128, min_length=64):
     """Longest exact run within bounded relative offsets, not a global search."""
     best = None
     for delta in range(-max_shift, max_shift + 1):
@@ -23,6 +23,56 @@ def shifted_overlap(a, b, max_shift=128, min_length=64):
                             "relative_shift": delta}
             else:
                 run = 0
+    return best
+
+def shifted_overlap(a, b, max_shift=128, min_length=64):
+    """Exact bounded search using block equality and binary extension.
+
+    A run of at least m bytes contains a full aligned block of size
+    floor((m+1)/2). Extend each matching block in both directions;
+    preserve the reference implementation's offset and tie order.
+    """
+    if min_length < 2:
+        return shifted_overlap_reference(a, b, max_shift, min_length)
+    a, b = bytes(a), bytes(b)
+    block = (min_length + 1) // 2
+    best = None
+    for delta in range(-max_shift, max_shift + 1):
+        if delta == 0:
+            continue
+        x, y = max(0, -delta), max(0, delta)
+        limit = min(len(a)-x, len(b)-y)
+        if limit < min_length or (best is not None and limit <= best["length"]):
+            continue
+        k = 0
+        while k + block <= limit:
+            if a[x+k:x+k+block] != b[y+k:y+k+block]:
+                k += block
+                continue
+            # Equality of a contiguous extension is monotone in its length.
+            lo, hi = 0, k
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if a[x+k-mid:x+k] == b[y+k-mid:y+k]:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            start = k - lo
+            end = k + block
+            lo, hi = 0, limit - end
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if a[x+end:x+end+mid] == b[y+end:y+end+mid]:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            end += lo
+            length = end - start
+            if length >= min_length and (best is None or length > best["length"]):
+                best = {"left_offset": x+start, "right_offset": y+start,
+                        "length": length, "relative_shift": delta}
+            # Skip only blocks starting inside the already verified run.
+            k = ((end + block - 1) // block) * block
     return best
 
 def audit(samples):
@@ -146,6 +196,27 @@ class TestAudit(unittest.TestCase):
         shared = bytes(range(64, 192))
         self.assertIsNone(shifted_overlap(shared, b"abc"+shared, max_shift=2))
         self.assertIsNone(shifted_overlap(b"a"*63, b"b"+b"a"*63))
+    def test_shifted_differential(self):
+        import random
+        rng = random.Random(2530)
+        for m in (2, 3, 4, 7, 16, 63, 64, 65):
+            for _ in range(30):
+                a = bytes(rng.randrange(4) for _ in range(rng.randrange(0, 180)))
+                b = bytes(rng.randrange(4) for _ in range(rng.randrange(0, 180)))
+                if len(a) >= m:
+                    start = rng.randrange(len(a)-m+1)
+                    b = b[:start] + a[start:start+m] + b[start+m:]
+                self.assertEqual(shifted_overlap(a, b, 8, m),
+                                 shifted_overlap_reference(a, b, 8, m))
+    def test_shifted_block_boundaries_and_ties(self):
+        for m in (3, 4, 63, 64, 65):
+            for start in range((m+1)//2):
+                a = b"a"*start + b"x"*m + b"b"*m
+                b = b"c"*(start+2) + b"x"*m + b"d"*m
+                self.assertEqual(shifted_overlap(a, b, 4, m),
+                                 shifted_overlap_reference(a, b, 4, m))
+        self.assertEqual(shifted_overlap(b"x"*200, b"x"*201, 8, 64),
+                         shifted_overlap_reference(b"x"*200, b"x"*201, 8, 64))
     def test_bounds(self):
         with self.assertRaises(ValueError):
             audit([("a",b"ABC",0,3)])
