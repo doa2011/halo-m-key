@@ -5,6 +5,26 @@ import json
 from pathlib import Path
 import unittest
 
+def shifted_overlap(a, b, max_shift=128, min_length=64):
+    """Longest exact run within bounded relative offsets, not a global search."""
+    best = None
+    for delta in range(-max_shift, max_shift + 1):
+        if delta == 0:
+            continue
+        x, y = max(0, -delta), max(0, delta)
+        limit = min(len(a)-x, len(b)-y)
+        run = 0
+        for k in range(max(0, limit)):
+            if a[x+k] == b[y+k]:
+                run += 1
+                if run >= min_length and (best is None or run > best["length"]):
+                    best = {"left_offset": x+k-run+1,
+                            "right_offset": y+k-run+1, "length": run,
+                            "relative_shift": delta}
+            else:
+                run = 0
+    return best
+
 def audit(samples):
     groups = {}
     aligned = []
@@ -23,8 +43,11 @@ def audit(samples):
     # 实际检查数包含首个差异字节；末字节差异仍属于完整检查。
     # 本轮仅修正统计，真实模块边界、0xC1 语义及 REL 仍待验证。
     comparisons = []
+    shifted = []
     for i, (left, a, left_hash) in enumerate(aligned):
-        for right, b, right_hash in aligned[i+1:]:
+        for j, (right, b, right_hash) in enumerate(aligned[i+1:], i+1):
+            match = shifted_overlap(a, b)
+            shifted.append({"left_index": i, "right_index": j, "match": match})
             limit = min(len(a), len(b))
             common = next((j for j in range(limit) if a[j] != b[j]), limit)
             different = common < limit
@@ -38,6 +61,9 @@ def audit(samples):
                                 "termination": "byte_difference" if different else
                                     ("both_slice_ends" if len(a) == len(b) else "shorter_slice_end")})
     return {"aligned_following_comparisons": comparisons,
+            "shifted_following_comparisons": shifted,
+            "shifted_search": {"max_shift": 128, "min_length": 64,
+                               "offset_origin": "prefix_stop", "global_search": False},
             "sample_count":sum(map(len,groups.values())),
             "unique_prefix_count":len(groups),"groups":groups,
             "module_boundaries_verified":False,
@@ -104,6 +130,22 @@ class TestAudit(unittest.TestCase):
                 self.assertEqual(c["fully_compared"], full)
                 self.assertEqual(c["first_difference_verified"],
                                  any(x != y for x, y in zip(a, b)))
+    def test_shifted_overlap_both_directions(self):
+        shared = bytes(range(64, 192))
+        for a, b, delta in [(shared, b"abc"+shared, 3),
+                            (b"abc"+shared, shared, -3)]:
+            match = shifted_overlap(a, b)
+            self.assertEqual(match["length"], len(shared))
+            self.assertEqual(match["relative_shift"], delta)
+    def test_shifted_overlap_internal_and_truncated(self):
+        shared = bytes(range(64, 192))
+        match = shifted_overlap(b"aaa"+shared+b"x", b"bbbbbb"+shared[:90])
+        self.assertEqual(match, {"left_offset": 3, "right_offset": 6,
+                                 "length": 90, "relative_shift": 3})
+    def test_shifted_overlap_limits(self):
+        shared = bytes(range(64, 192))
+        self.assertIsNone(shifted_overlap(shared, b"abc"+shared, max_shift=2))
+        self.assertIsNone(shifted_overlap(b"a"*63, b"b"+b"a"*63))
     def test_bounds(self):
         with self.assertRaises(ValueError):
             audit([("a",b"ABC",0,3)])
